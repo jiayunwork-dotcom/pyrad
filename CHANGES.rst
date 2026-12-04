@@ -4,6 +4,21 @@ Changelog
 Unreleased
 ----------
 
+* ``Server`` and ``ServerAsync`` (and therefore ``pyrad.proxy.Proxy``) gain
+  ``dup_window`` (seconds, default ``0`` = disabled, unchanged behavior) and
+  ``dup_max_entries`` (default ``1024``) constructor parameters for duplicate
+  request suppression. When enabled, requests with the same source IP and UDP
+  port, code, Identifier and Request Authenticator within the window are
+  treated as retransmissions: the handler runs only for the first request and
+  every later duplicate receives the exact bytes of the most recent reply
+  (duplicates arriving before the reply is sent are queued and flushed with
+  it). The window is measured with ``time.monotonic``; expired entries are
+  handled as new requests, the cache is bounded by ``dup_max_entries``
+  (registered requests and waiting duplicates share the quota, and the oldest
+  registration is evicted with its waiters on overflow), and a request whose
+  handler raises is invalidated so a retransmission is processed again.
+  Invalid ``dup_window`` (negative, non-numeric or bool) and non-positive or
+  non-integer ``dup_max_entries`` raise ``ValueError``.
 * pyrad no longer depends on netaddr; it was only used by the tests and
   is now in the ``test`` dependency group. ipv6prefix values given as
   ``netaddr.IPNetwork`` are still accepted. Code that imports netaddr

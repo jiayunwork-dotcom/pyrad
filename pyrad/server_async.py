@@ -5,10 +5,12 @@
 import asyncio
 import logging
 import socket
+import time
 
 from abc import abstractmethod, ABCMeta
 from enum import Enum
 from datetime import datetime, timezone
+from pyrad import dup
 from pyrad.packet import Packet, AccessAccept, AccessReject, \
     AccountingRequest, AccountingResponse, \
     DisconnectACK, DisconnectNAK, DisconnectRequest, CoARequest, \
@@ -75,13 +77,23 @@ class DatagramProtocolServer(asyncio.Protocol):
     def send_response(self, reply, addr):
         """Send a reply packet to a client.
 
+        The exact encoded bytes are also recorded in the server's duplicate
+        cache when duplicate handling is enabled, so retransmissions of the
+        same request receive the same reply bytes and duplicates waiting for
+        the reply are flushed.
+
         :param reply: reply packet, e.g. created with
             :meth:`ServerAsync.CreateReplyPacket`
         :type  reply: pyrad.packet.Packet
         :param  addr: address of the client, as passed to the handler
         :type   addr: tuple
         """
-        self.transport.sendto(reply.ReplyPacket(), addr)
+        reply_bytes = reply.ReplyPacket()
+        self.transport.sendto(reply_bytes, addr)
+        cache = getattr(self.server, '_dup_cache', None)
+        if cache is not None:
+            cache.record_reply(dup.dup_key_from_reply(reply, source=addr),
+                               reply_bytes, time.monotonic())
 
     def datagram_received(self, data, addr):
         self.logger.debug('[%s:%d] Received %d bytes from %s', self.ip, self.port, len(data), addr)
@@ -185,7 +197,8 @@ class ServerAsync(metaclass=ABCMeta):
                  coa_port=3799, hosts=None, dictionary=None,
                  loop=None, logger_name='pyrad',
                  enable_pkt_verify=True,
-                 debug=False, enforce_ma=False):
+                 debug=False, enforce_ma=False,
+                 dup_window=0, dup_max_entries=1024):
         """
         :param auth_port: port to listen on for authentication packets
         :type  auth_port: int
@@ -215,7 +228,27 @@ class ServerAsync(metaclass=ABCMeta):
         :param enforce_ma: drop Access-Requests without a Message-Authenticator
             (an invalid Message-Authenticator is always dropped)
         :type  enforce_ma: bool
+        :param dup_window: suppress duplicate requests for this many seconds
+            after the first receipt. A duplicate is a request with the same
+            source IP and UDP port, code, Identifier and Request
+            Authenticator; within the window its handler is not run again
+            and it receives the bytes of the most recent reply. ``0`` (the
+            default) disables duplicate handling and keeps the historical
+            behavior. Negative values, non-numbers and bools raise
+            :exc:`ValueError`. The window is measured with
+            :func:`time.monotonic`.
+        :type  dup_window: int or float
+        :param dup_max_entries: maximum number of registered requests and
+            duplicates waiting for a reply kept by the duplicate cache;
+            when it is exceeded the oldest registration and its waiting
+            duplicates are discarded. Must be a positive integer.
+        :type  dup_max_entries: int
+        :raises ValueError: if ``dup_window`` or ``dup_max_entries`` is
+            invalid
         """
+
+        dup_window = dup.validate_dup_window(dup_window)
+        dup_max_entries = dup.validate_dup_max_entries(dup_max_entries)
 
         # resolved when used, asyncio.get_event_loop() fails outside of a
         # running loop since Python 3.14
@@ -242,7 +275,28 @@ class ServerAsync(metaclass=ABCMeta):
         self.debug = debug
         self.enforce_ma = enforce_ma
 
+        self.dup_window = dup_window
+        self.dup_max_entries = dup_max_entries
+        # None means the feature is off and every packet follows the old
+        # path directly to the handler
+        self._dup_cache = (dup.DuplicateCache(dup_window, dup_max_entries)
+                            if dup_window > 0 else None)
+
     def __request_handler__(self, protocol, req, addr):
+        cache = self._dup_cache
+        dup_key = None
+        if cache is not None:
+            # all host and packet checks in DatagramProtocolServer passed;
+            # register the request only now, right before dispatching it
+            dup_key = dup.dup_key_from_packet(req, source=addr)
+
+            def send_copy(reply_bytes):
+                protocol.transport.sendto(reply_bytes, addr)
+
+            if not cache.process(dup_key, time.monotonic(), send_copy):
+                # a live duplicate: the handler must not run again; the
+                # cached reply was replayed or the copy is queued
+                return
 
         try:
             if protocol.server_type == ServerType.Acct:
@@ -258,6 +312,10 @@ class ServerAsync(metaclass=ABCMeta):
             else:
                 self.logger.error('[%s:%s] Unexpected request found', protocol.ip, protocol.port)
         except Exception as exc:
+            if dup_key is not None:
+                # a failing handler invalidates the registration so a
+                # retransmitted request is handled again
+                cache.discard(dup_key)
             if self.debug:
                 self.logger.exception('[%s:%s] Unexpected error', protocol.ip, protocol.port)
 

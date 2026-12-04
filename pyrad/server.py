@@ -3,11 +3,14 @@
 # Copyright 2003-2004,2007,2016 Wichert Akkerman <wichert@wiggy.net>
 
 import ipaddress
+import logging
 import select
 import socket
+import time
+
+from pyrad import dup
 from pyrad import host
 from pyrad import packet
-import logging
 
 
 logger = logging.getLogger('pyrad')
@@ -139,7 +142,8 @@ class Server(host.Host):
 
     def __init__(self, addresses=[], authport=1812, acctport=1813, coaport=3799,
                  hosts=None, dict=None, auth_enabled=True, acct_enabled=True, coa_enabled=False,
-                 enforce_ma=False, enable_pkt_verify=True):
+                 enforce_ma=False, enable_pkt_verify=True,
+                 dup_window=0, dup_max_entries=1024):
         """
         :param addresses: IP addresses or host names to listen on. The
             constructor binds them with :meth:`~pyrad.server.Server.BindToAddress`. Without
@@ -172,7 +176,27 @@ class Server(host.Host):
         :param enable_pkt_verify: drop Accounting, CoA and Disconnect requests
             with an invalid Request Authenticator
         :type  enable_pkt_verify: bool
+        :param dup_window: suppress duplicate requests for this many seconds
+            after the first receipt. A duplicate is a request with the same
+            source IP and UDP port, code, Identifier and Request
+            Authenticator; within the window its handler is not run again
+            and it receives the bytes of the most recent reply. ``0`` (the
+            default) disables duplicate handling and keeps the historical
+            behavior. Negative values, non-numbers and bools raise
+            :exc:`ValueError`. The window is measured with
+            :func:`time.monotonic`.
+        :type  dup_window: int or float
+        :param dup_max_entries: maximum number of registered requests and
+            duplicates waiting for a reply kept by the duplicate cache;
+            when it is exceeded the oldest registration and its waiting
+            duplicates are discarded. Must be a positive integer.
+        :type  dup_max_entries: int
+        :raises ValueError: if ``dup_window`` or ``dup_max_entries`` is
+            invalid
         """
+        dup_window = dup.validate_dup_window(dup_window)
+        dup_max_entries = dup.validate_dup_max_entries(dup_max_entries)
+
         host.Host.__init__(self, authport, acctport, coaport, dict)
         if hosts is None:
             self.hosts = {}
@@ -187,6 +211,13 @@ class Server(host.Host):
         self.coafds = []
         self.enforce_ma = enforce_ma
         self.enable_pkt_verify = enable_pkt_verify
+
+        self.dup_window = dup_window
+        self.dup_max_entries = dup_max_entries
+        # None means the feature is off and every packet follows the old
+        # path directly to the handler
+        self._dup_cache = (dup.DuplicateCache(dup_window, dup_max_entries)
+                            if dup_window > 0 else None)
 
         for addr in addresses:
             self.BindToAddress(addr)
@@ -383,7 +414,7 @@ class Server(host.Host):
             raise ServerPacketError(
                 'Received non-authentication packet on authentication port')
         CheckMessageAuthenticator(pkt, self.enforce_ma)
-        self.HandleAuthPacket(pkt)
+        self._DispatchRequest(pkt, self.HandleAuthPacket)
 
     def _HandleAcctPacket(self, pkt):
         """Process a packet received on the accounting port.
@@ -401,7 +432,7 @@ class Server(host.Host):
                     'Received non-accounting packet on accounting port')
         if self.enable_pkt_verify and not pkt.VerifyAcctRequest():
             raise packet.PacketError('Packet verification failed')
-        self.HandleAcctPacket(pkt)
+        self._DispatchRequest(pkt, self.HandleAcctPacket)
 
     def _HandleCoaPacket(self, pkt):
         """Process a packet received on the CoA port.
@@ -419,9 +450,9 @@ class Server(host.Host):
         if self.enable_pkt_verify and not pkt.VerifyCoARequest():
             raise packet.PacketError('Packet verification failed')
         if pkt.code == packet.CoARequest:
-            self.HandleCoaPacket(pkt)
+            self._DispatchRequest(pkt, self.HandleCoaPacket)
         else:
-            self.HandleDisconnectPacket(pkt)
+            self._DispatchRequest(pkt, self.HandleDisconnectPacket)
 
     def _GrabPacket(self, pktgen, fd):
         """Read a packet from a network connection.
@@ -480,7 +511,68 @@ class Server(host.Host):
         """
         reply = pkt.CreateReply(**attributes)
         reply.source = pkt.source
+        if self._dup_cache is not None:
+            # remember the request identity so SendReplyPacket can associate
+            # the encoded reply with its duplicate-cache entry
+            setattr(reply, dup.DUP_KEY_ATTR, dup.dup_key_from_packet(pkt))
         return reply
+
+    def _DispatchRequest(self, pkt, handler):
+        """Run a validated request handler, gated by the duplicate cache.
+
+        With duplicate handling disabled (``dup_window == 0``) the handler
+        is called directly, preserving the historical behavior. Otherwise
+        the request is registered after all checks passed; a live duplicate
+        is not passed to the handler but receives the cached reply bytes, or
+        is queued until the reply is sent. If the handler raises the
+        registration is invalidated so a retransmission is handled anew.
+
+        :param pkt: validated received request
+        :type  pkt: pyrad.packet.Packet
+        :param handler: one of ``HandleAuthPacket``, ``HandleAcctPacket``,
+            ``HandleCoaPacket`` or ``HandleDisconnectPacket``
+        :type  handler: callable
+        """
+        cache = self._dup_cache
+        if cache is None:
+            handler(pkt)
+            return
+
+        key = dup.dup_key_from_packet(pkt)
+
+        def send_copy(reply_bytes):
+            pkt.fd.sendto(reply_bytes, pkt.source)
+
+        is_new = cache.process(key, time.monotonic(), send_copy)
+        if not is_new:
+            return
+        try:
+            handler(pkt)
+        except Exception:
+            # a failed handler must not leave the request registered: the
+            # NAS retransmission has to run the handler again
+            cache.discard(key)
+            raise
+
+    def SendReplyPacket(self, fd, pkt):
+        """Send a reply packet to the address in ``pkt.source``.
+
+        Overrides :meth:`pyrad.host.Host.SendReplyPacket` to feed the exact
+        bytes sent to the duplicate cache when duplicate handling is
+        enabled: later retransmissions of the same request receive these
+        bytes verbatim, and duplicates waiting for the reply are flushed.
+
+        :param  fd: socket to send the packet with
+        :type   fd: socket.socket
+        :param pkt: reply packet to send
+        :type  pkt: pyrad.packet.Packet
+        """
+        reply_bytes = pkt.ReplyPacket()
+        fd.sendto(reply_bytes, pkt.source)
+        cache = self._dup_cache
+        if cache is not None:
+            cache.record_reply(dup.dup_key_from_reply(pkt), reply_bytes,
+                               time.monotonic())
 
     def _ProcessInput(self, fd):
         """Process available data.

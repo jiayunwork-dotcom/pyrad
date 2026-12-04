@@ -349,6 +349,64 @@ Before a handler is called the server drops invalid requests:
   authenticator, which proves that the client knows the secret. This
   check can be disabled with ``enable_pkt_verify=False``.
 
+Duplicate requests (NAS retransmissions)
+----------------------------------------
+
+A NAS that does not receive a reply resends the request unchanged, often
+from the same source UDP port. By default every copy reaches the handler
+again, which can bill an Accounting-Request twice or consume a one-time
+credential (for example a one-time password or a CHAP challenge) twice.
+Pass ``dup_window`` to :class:`~pyrad.server.Server` (and to
+:class:`~pyrad.server_async.ServerAsync`; :class:`~pyrad.proxy.Proxy`
+inherits the behavior) to suppress such duplicates:
+
+.. code-block:: python
+
+    server = MyServer(addresses=["127.0.0.1"], hosts=hosts,
+                      dict=Dictionary("dictionary"),
+                      dup_window=30,      # seconds; 0 (default) disables it
+                      dup_max_entries=1024)
+
+A request counts as a duplicate only when all of these are identical to
+the first one: the source IP address and UDP port, the RADIUS code, the
+Identifier and the Request Authenticator. Any difference makes it a new
+request. Only packets that passed the client lookup and the packet
+validation and were handed to a handler are registered; the window runs
+from the first receipt and is measured with :func:`time.monotonic`, so
+after ``dup_window`` seconds the same packet is processed as a new
+request again.
+
+Inside the window a duplicate never runs the handler again:
+
+* once the handler sent a reply with
+  :meth:`~pyrad.server.Server.SendReplyPacket` (or
+  :meth:`~pyrad.server_async.DatagramProtocolServer.send_response`),
+  every later duplicate receives the exact bytes of the most recently
+  sent reply;
+* a duplicate arriving before the reply is sent is queued and receives
+  the same reply as soon as the handler sends it (the queue is bounded
+  by the window); dropping those early copies would also be allowed.
+
+``dup_max_entries`` (default ``1024``) bounds the cache: registered
+requests and duplicates waiting for a reply together occupy slots. When
+the limit is exceeded the registration received first is discarded
+together with its waiting duplicates, and a later copy of that packet is
+handled as a new request. A request whose handler raises is also
+invalidated, so the NAS retransmission runs the handler again.
+
+``dup_window`` must be a non-negative ``int`` or ``float`` (a bool, a
+string or another non-number, or a negative value raises
+:exc:`ValueError`); ``dup_max_entries`` must be a positive integer
+(``True`` is rejected as a bool). The feature is off by default
+(``dup_window=0``), so existing deployments keep processing every
+packet exactly as before.
+
+The same parameters work for :class:`~pyrad.server_async.ServerAsync`;
+this also covers handlers that answer from a task started with
+``loop.create_task`` (the pattern recommended above): duplicates that
+arrive while the task is still working are queued and flushed with the
+reply.
+
 asyncio
 -------
 
